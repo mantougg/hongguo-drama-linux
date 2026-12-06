@@ -53,6 +53,10 @@ const MAX_DURATION_MS = 24 * 60 * 60 * 1000; // 上游窗口上限，超过会�
 const MAX_EMPTY_PAGES = 2;             // 连续空页就停：上游偶尔 has_more=true 却一直给空
 const PAGE_GAP_MS = 120;               // 相邻分页间隔，别把上游打急
 const MAX_RESPONSE_BYTES = 8 * 1024 * 1024;
+// 网关限流时仍返回 code 0，但列表为空、游标停滞在同一毫秒。此时原地重试
+// 比推进游标更有效；恢复通常在秒级，超过重试次数就让分页护栏如实失败。
+const FIRST_WINDOW_RETRIES = 2;        // 首个窗口空响应的原地重试次数
+const FIRST_WINDOW_RETRY_MS = 1500;    // 原地重试间隔（后续按次数翻倍）
 
 const CACHE_TTL_OK = 5 * 60 * 1000;
 const CACHE_TTL_FAIL = 15 * 1000;
@@ -426,6 +430,12 @@ async function fetchDanmaku(options = {}) {
     let emptyPages = 0;
     let truncated = false;
     let failure = '';
+    let emptyWindowRetries = 0;
+    let stagnantCursorMs = null;
+    // 测试注入用：覆盖原地重试间隔；正常路径按重试次数递增等待。
+    const waitRetry = attempt => new Promise(resolve => setTimeout(resolve,
+      Number.isInteger(options.firstWindowRetryMs) && options.firstWindowRetryMs >= 0
+        ? options.firstWindowRetryMs : FIRST_WINDOW_RETRY_MS * attempt));
 
     try {
       for (let page = 0; page < MAX_PAGES; page++) {
@@ -454,6 +464,20 @@ async function fetchDanmaku(options = {}) {
         if (pageItems.length) emptyPages = 0;
         else emptyPages++;
 
+        // 网关限流时给「code 0 + 空列表」的假成功页，且游标与上一空页相同或缺失。
+        // 推进游标只会撞上 nextMs <= start 的护栏并以「未返回有效分页」告终，
+        // 所以在原地等待后重读同一窗口。游标正常前进的空窗口是真实稀疏剧集，
+        // 不加等待照常翻页。明确说没有更多（has_more=false）也照常收尾。
+        if (!pageItems.length && !collected.length && hasMore !== false) {
+          if (emptyWindowRetries < FIRST_WINDOW_RETRIES &&
+              (nextMs === null || nextMs === stagnantCursorMs)) {
+            emptyWindowRetries++;
+            await waitRetry(emptyWindowRetries);
+            continue; // start 未变，重读同一窗口
+          }
+          stagnantCursorMs = nextMs;
+        }
+
         for (const item of pageItems) {
           const seconds = toSeconds(item.timeRaw);
           if (seconds === null) continue;
@@ -473,13 +497,13 @@ async function fetchDanmaku(options = {}) {
         if (nextMs === null) {
           if (hasMore === true) {
             truncated = true;
-            if (!collected.length) failure = '弹幕接口未返回有效分页，请稍后重试';
+            if (!collected.length) failure = '弹幕接口分页信号异常（可能被限流），请稍后重试';
           }
           break;
         }
         if (nextMs <= start || nextMs > MAX_TIME_SECONDS * 1000 || emptyPages >= MAX_EMPTY_PAGES || page === MAX_PAGES - 1) {
           truncated = true;
-          if (!collected.length) failure = '弹幕接口未返回有效分页，请稍后重试';
+          if (!collected.length) failure = '弹幕接口暂时没有返回弹幕（可能被限流），请稍后重试';
           break;
         }
         start = nextMs;

@@ -16,6 +16,7 @@ const checks = [
   "check-hongguo-identity.cjs",
   "check-episode-directory.cjs",
   "check-modern-app-playback.cjs",
+  "check-danmaku-throttle.cjs",
   "check-xifan-title-display.cjs",
   "check-following-downloads.cjs",
   "check-default-compat.cjs",
