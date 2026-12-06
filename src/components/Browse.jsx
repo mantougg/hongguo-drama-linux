@@ -526,7 +526,7 @@ function Browse({ onNavigate, active = true }) {
               <>
                 <div className="browse-drawer-body">
                   <div className="browse-drawer-info">
-                    {detail.cover && <img src={detail.cover} alt="" className="browse-drawer-cover" />}
+                    {detail.cover && <img key={detail.cover} src={detail.cover} alt="" className="browse-drawer-cover" referrerPolicy="no-referrer" onError={event => { event.currentTarget.style.display = 'none'; }} />}
                     <div className="browse-drawer-meta">
                       <div className="browse-drawer-count">
                         {mediaSourceLabel(detail.series_id, mediaSources)} · 共 {detail.total} 集 · 已下载 <b>{detail.completedCount}</b> 集

@@ -1,3 +1,4 @@
+const { normalizeCoverUrl } = require('./cover-url');
 const axios = require('axios');
 const fs = require('fs');
 const path = require('path');
@@ -162,6 +163,15 @@ function markWebMediaFailure(playInfo) {
   if (failedWebMedia.size > 128) failedWebMedia.delete(failedWebMedia.keys().next().value);
 }
 
+// Failed media must not be resurrected by the short empty-response fallback.
+function markAppMediaFailure(candidate) {
+  if (candidate?.source !== 'app' || !candidate.url) return;
+  for (const [key, { value }] of responseCache) {
+    if (key.startsWith('play:app-hd:') && String(value.vid) === String(candidate.vid) &&
+        (value.url === candidate.url || value.variants?.some(item => item.url === candidate.url))) responseCache.delete(key);
+  }
+}
+
 const canceledLookup = () => Object.assign(new Error('已取消取源请求'), { code: 'ERR_CANCELED' });
 
 async function joinCachedRequest(key, request, signal) {
@@ -187,21 +197,27 @@ async function joinCachedRequest(key, request, signal) {
 }
 
 /** 仅保留短期成功结果；重复点击共享请求，失败后立即允许重试。 */
-async function cachedRequest(key, ttl, load, { force = false, signal } = {}) {
+async function cachedRequest(key, ttl, load, { force = false, signal, maxStale = 0, canUseStale = () => false } = {}) {
   if (signal?.aborted) throw canceledLookup();
   const cached = responseCache.get(key);
   if (!force && cached && cached.expires > Date.now()) return cached.value;
-  responseCache.delete(key);
+  if (!maxStale || !cached || Date.now() >= cached.expires + maxStale) responseCache.delete(key);
   const pending = !force && pendingRequests.get(key);
   if (pending) return joinCachedRequest(key, pending, signal);
   const request = { controller: signal ? new AbortController() : null, waiters: 0 };
   request.promise = Promise.resolve().then(() => load(request.controller?.signal)).then(value => {
+    if (request.controller?.signal.aborted) throw canceledLookup();
     // A forced lookup owns the cache even if an older request finishes later.
     if (pendingRequests.get(key) === request) {
       responseCache.set(key, { value, expires: Date.now() + ttl });
       if (responseCache.size > 128) responseCache.delete(responseCache.keys().next().value);
     }
     return value;
+  }, error => {
+    if (!request.controller?.signal.aborted && maxStale && cached && responseCache.get(key) === cached &&
+        Date.now() < cached.expires + maxStale && canUseStale(error, cached.value)) return { ...cached.value, stale: true };
+    if (responseCache.get(key) === cached && pendingRequests.get(key) === request) responseCache.delete(key);
+    throw error;
   }).finally(() => {
     if (pendingRequests.get(key) === request) pendingRequests.delete(key);
   });
@@ -280,14 +296,14 @@ function parseEpisodeListHtml(html, seriesId) {
     title: '',
     series_id: String(seriesId),
     series_title: seriesTitle,
-    cover,
+    cover: normalizeCoverUrl(cover),
     web_available: webAccessibleEpisodes === null ? null : i < webAccessibleEpisodes,
   }));
 
   return {
     series_id: String(seriesId),
     series_title: seriesTitle,
-    cover: cover || (episodes[0] && episodes[0].cover) || '',
+    cover: normalizeCoverUrl(cover) || (episodes[0] && episodes[0].cover) || '',
     total: episodes.length,
     episode_count: expectedEpisodeCount(detail),
     web_accessible_episodes: webAccessibleEpisodes,
@@ -544,7 +560,7 @@ function parseAppEpisodeDirectory(vd, sid, source) {
     return {
       vid, vid_index: vidIndex, title: item.title || '',
       series_id: sid, series_title: vd.series_title || '',
-      cover: item.cover_url || vd.series_cover || vd.cover_url || '',
+      cover: normalizeCoverUrl(item.cover_url || vd.series_cover || vd.cover_url),
       content_type: contentType || '1004',
       locked: item.disable_play === true || item.locked === true,
     };
@@ -557,7 +573,7 @@ function parseAppEpisodeDirectory(vd, sid, source) {
   return {
     series_id: sid,
     series_title: vd.series_title || '未命名短剧',
-    cover: vd.series_cover || vd.cover_url || episodes[0].cover || '',
+    cover: normalizeCoverUrl(vd.series_cover || vd.cover_url) || episodes[0].cover || '',
     description: vd.series_intro || '',
     total: episodes.length,
     episodes,
@@ -682,37 +698,53 @@ async function fetchPlayUrlSingle(vid, sid, options = {}) {
     const catalogEpisode = responseCache.get(`episodes:${sid}`)?.value?.episodes?.find(ep => ep.vid === String(vid));
     const contentType = String(options.contentType ?? catalogEpisode?.content_type) === '1001' ? '1001' : '1004';
     const cacheKey = `play:app-hd:${sid || ''}:${vid}:${quality}:${contentType}`;
+    const deferredRoutes = new Set(options.deferRoutes);
     return await cachedRequest(cacheKey, 30000, async signal => {
       const app = require('./app-source');
       const deadline = Date.now() + 30000;
       const routes = [
-        ...(['preload', 'video-tab-upstream', 'video-tab'].map(route => [route, app.fetchModernAppPlayUrl])),
-        ['legacy', app.fetchAppPlayUrl],
-      ].filter(([, fetch]) => typeof fetch === 'function');
+        ['app-current', 'preload', app.fetchModernAppPlayUrl],
+        ['app-video-tab-upstream', 'video-tab-upstream', app.fetchModernAppPlayUrl],
+        ['app-video-tab', 'video-tab', app.fetchModernAppPlayUrl],
+        ['app-preload-backup', 'preload-backup', app.fetchModernAppPlayUrl],
+        ['app-player', 'player', app.fetchModernAppPlayUrl],
+        ['app-legacy', 'legacy', app.fetchAppPlayUrl],
+      ].filter(([, , fetch]) => typeof fetch === 'function')
+        .sort(([a], [b]) => Number(deferredRoutes.has(a)) - Number(deferredRoutes.has(b)));
+      const attempts = [];
       let lastError;
-      for (const [route, fetch] of routes) {
+      for (const [sourceProvider, route, fetch] of routes) {
         try {
-          return await fetch(String(vid), {
-            quality, preferQuality: true, contentType, route,
+          const result = await fetch(String(vid), {
+            quality, preferQuality: true, contentType, route, sourceProvider,
             deadline: route === 'legacy' ? Math.min(deadline, Date.now() + 12000) : deadline,
             role: ['foreground', 'next', 'distant'].includes(options.role) ? options.role : undefined,
             onStage: typeof options.onStage === 'function' ? options.onStage : undefined,
             supplementDeadline: options.supplementDeadline, signal,
           });
+          return attempts.length ? { ...result, attempts } : result;
         } catch (error) {
           lastError = error;
+          attempts.push({ route: sourceProvider, code: sourceFailure('app', error).code });
           const retryable = ['EMPTY_RESPONSE', 'MISSING_MODEL', 'ETIMEDOUT', 'ECONNABORTED',
             'ECONNRESET', 'ENOTFOUND', 'EAI_AGAIN', 'ERR_NETWORK'].includes(error.code)
             || (error.status >= 500 && error.status < 600);
           if (!retryable || error.recovery?.stage === 'supplement' || signal?.aborted || Date.now() >= deadline) break;
         }
       }
-      throw unavailableSources([sourceFailure('app', lastError)], quality);
-    }, options);
+      throw Object.assign(unavailableSources([sourceFailure('app', lastError)], quality), { attempts, terminal: lastError?.recovery?.stage === 'supplement' });
+    }, { ...options, force: options.force || deferredRoutes.size > 0, maxStale: 2 * 60 * 1000,
+      canUseStale: (error, value) => !deferredRoutes.has(value.sourceProvider) && !sourceRecoveryTerminal(error) && error.attempts?.some(attempt => attempt.code === 'EMPTY_RESPONSE') &&
+        error.attempts.every(attempt => ['EMPTY_RESPONSE', 'MISSING_MODEL'].includes(attempt.code)),
+    });
   } catch (error) {
     return { url: null, spadeA: null, codec: null, error: error.message,
-      ...(error.code === 'SOURCE_UNAVAILABLE' ? { code: error.code, sources: error.sources } : {}) };
+      ...(error.code === 'SOURCE_UNAVAILABLE' ? { code: error.code, sources: error.sources, attempts: error.attempts } : {}) };
   }
+}
+
+function sourceRecoveryTerminal(error) {
+  return error.terminal || error.sources?.some(source => source.stage === 'supplement');
 }
 
 function sourceFailure(source, error) {
@@ -1204,4 +1236,5 @@ module.exports = {
   WEB_UA,
   WEB_REFERER,
   markWebMediaFailure,
+  markAppMediaFailure,
 };

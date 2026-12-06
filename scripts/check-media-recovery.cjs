@@ -63,6 +63,54 @@ function load(fetchPlayUrlSingle, overrides = {}) {
   const harness = (fn, overrides) => { const h=load(fn, overrides); harnesses.push(h); return h; };
   const task = id => ({id, type:'hongguo',filename:id+'.mp4',customDir:root,hongguoInfo:{vid:'11',series_id:'1'}});
   async function check(name, fn) { try { await fn(); console.log('PASS '+name); } catch(e) { failures++; console.error('FAIL '+name+': '+e.message); } }
+  await check('failed App media changes route after two candidates and preserves content type', async () => {
+    const calls = [], attempted = [], failed = [];
+    let savedSeries;
+    const seriesStore = { saveTasks() {}, getSettings: () => ({ root }),
+      saveSeries: value => { savedSeries = JSON.parse(JSON.stringify(value)); },
+      getSeries: () => JSON.parse(JSON.stringify(savedSeries)),
+    };
+    const h = harness(async (_vid, _sid, options) => {
+      calls.push(options);
+      const sourceProvider = calls.length === 1 ? 'app-current' : 'app-video-tab-upstream';
+      const primary = { ...info('/route-' + calls.length), sourceProvider };
+      return { ...primary, variants: [primary, { ...primary, url: primary.url + '?backup=1' }, { ...primary, url: primary.url + '?backup=2' }] };
+    }, { './src/store': seriesStore });
+    h.context.setTimeout = (fn, ms) => setTimeout(fn, Math.min(ms, 5));
+    h.run("upsertSeriesRegistry({ series_id: '1', content_type: '1004', episodes: [{ vid: '11', content_type: '1001' }] })");
+    assert.equal(savedSeries[0].content_type, '1004');
+    assert.equal(savedSeries[0].episodes[0].content_type, '1001');
+    h.run('seriesRegistry = []; loadSeriesRegistry()');
+    // A later website catalogue without content types must preserve the known App metadata.
+    h.run("upsertSeriesRegistry({ series_id: '1', episodes: [{ vid: '11' }] })");
+    assert.equal(savedSeries[0].episodes[0].content_type, '1001');
+    h.run('seriesRegistry = []; loadSeriesRegistry()');
+    // The provider module exposed inside the VM is intentionally replaceable for this test.
+    const native = h.run('hongguo'); native.markAppMediaFailure = value => failed.push(value);
+    const value = await h.context.withMediaRecovery('11', '1', {}, async candidate => {
+      attempted.push(candidate);
+      if (candidate.sourceProvider === 'app-current') throw Object.assign(new Error('broken media'), { mediaRetryable: true });
+      return 'ready';
+    });
+    assert.equal(value, 'ready'); assert.equal(attempted.length, 3); assert.equal(failed.length, 2);
+    assert.deepEqual(Array.from(calls[1].deferRoutes), ['app-current']);
+    assert.equal(calls[1].contentType, '1001'); assert.equal(calls[1].force, true);
+  });
+  await check('recovery never transfers an identical failed candidate again and stops terminal source failures', async () => {
+    let lookups = 0, transfers = 0;
+    const h = harness(async () => { lookups++; return { ...info('/same'), sourceProvider: 'app-current' }; });
+    h.context.setTimeout = (fn, ms) => setTimeout(fn, Math.min(ms, 5));
+    await assert.rejects(h.context.withMediaRecovery('11', '1', {}, async () => {
+      transfers++; throw Object.assign(new Error('broken media'), { mediaRetryable: true });
+    }), /broken media/);
+    assert.equal(transfers, 1); assert.ok(lookups <= 3);
+    for (const code of ['BUSINESS_REJECTED', 'QUALITY_UNAVAILABLE', 'SECURITY_BLOCKED', 'EMPTY_RESPONSE', 'MISSING_MODEL']) {
+      let requests = 0;
+      const terminal = harness(async () => { requests++; return { url: null, code: 'SOURCE_UNAVAILABLE', sources: [{ source: 'app', code }] }; });
+      await assert.rejects(terminal.context.withMediaRecovery('11', '1', {}, () => assert.fail('no usable media')));
+      assert.equal(requests, 1, code);
+    }
+  });
   await check('download refreshes a failed address without another click',async()=>{
     const calls=[]; const h=harness(async(_v,_s,o)=>{ calls.push(o); return calls.length===1?info('/missing','web'):info('/ok'); });
     const t=task('refresh'); await h.context.executeHongguoDownload(t);

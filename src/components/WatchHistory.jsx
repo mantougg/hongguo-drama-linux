@@ -8,6 +8,7 @@ export default function WatchHistory({ active = true, onNavigate }) {
   const [checking, setChecking] = useState(false);
   const [opening, setOpening] = useState('');
   const [error, setError] = useState('');
+  const [failedCovers, setFailedCovers] = useState({});
   const [status, setStatus] = useState('');
   const request = useRef(0);
   const openingRef = useRef(false);
@@ -80,7 +81,7 @@ export default function WatchHistory({ active = true, onNavigate }) {
       <button className="btn btn-primary" onClick={() => onNavigate?.('browse')}>去发现短剧</button>
     </div> : <ul className="history-list">{rows.map(row => <li className="history-row" key={row.series_id}>
       <button className="history-resume" onClick={() => resume(row)} disabled={!!opening} aria-label={`继续观看 ${row.series_title} 第${row.vid_index}集${row.hasUpdates ? `，有更新${row.unreadEpisodes ? `，新增${row.unreadEpisodes}集` : '，发现疑似续作'}` : ''}`}>
-        {row.cover ? <img className="history-cover" src={row.cover} alt="" loading="lazy" /> : <span className="history-cover history-cover-empty"><Play size={20} /></span>}
+        {row.cover && !failedCovers[row.cover] ? <img key={row.cover} className="history-cover" src={row.cover} alt="" loading="lazy" referrerPolicy="no-referrer" onError={() => setFailedCovers(previous => ({ ...previous, [row.cover]: true }))} /> : <span className="history-cover history-cover-empty"><Play size={20} /></span>}
         <span className="history-copy">
           <span className="history-name">{row.hasUpdates && <span className="history-dot" role="img" aria-label="有更新" />}{row.series_title}</span>
           <span className="history-progress">看到第 {row.vid_index} 集 / 共 {row.total} 集 · {Math.floor((row.currentTime || 0) / 60)}:{String(Math.floor((row.currentTime || 0) % 60)).padStart(2, '0')}</span>

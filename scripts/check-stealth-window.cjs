@@ -16,7 +16,7 @@ try {
     setAlwaysOnTop: value => { top = value; }, setOpacity: value => { opacity = value; },
     setFullScreenable() {}, webContents: { send: (name, state) => messages.push({ name, ...state }) },
   };
-  const controller = createStealthController({ getWindow: () => win, screen: {
+  const controller = createStealthController({ platform: 'linux', env: { XDG_SESSION_TYPE: 'x11' }, getWindow: () => win, screen: {
     getCursorScreenPoint: () => cursor,
     getDisplayNearestPoint: () => ({ workArea: { x: 0, y: 0, width: 1440, height: 900 } }),
   } });
@@ -33,5 +33,17 @@ try {
   assert.deepEqual(bounds, original); assert.deepEqual(minimum, [900, 620]);
   assert.equal(top, false); assert.equal(tick, null); assert.equal(controller.enabled, false);
   controller.setEnabled(true); controller.dispose(); assert.equal(tick, null);
+  top = false; bounds = { ...original }; minimum = [900, 620];
+  for (const env of [{ XDG_SESSION_TYPE: 'wayland' }, { XDG_SESSION_TYPE: 'x11', WAYLAND_DISPLAY: 'wayland-0' }]) {
+    const wayland = createStealthController({ platform: 'linux', env, getWindow: () => win, screen: {
+      getCursorScreenPoint: () => ({ x: 0, y: 0 }),
+      getDisplayNearestPoint: () => ({ workArea: { x: 0, y: 0, width: 1440, height: 900 } }),
+    } });
+    wayland.setEnabled(true);
+    bounds = { ...bounds, x: 100, y: 100 }; // compositor ignored placement
+    tick(); assert.equal(opacity, 1); assert.equal(messages.at(-1).concealed, false);
+    wayland.setEnabled(false); assert.equal(tick, null); assert.equal(top, false);
+    wayland.dispose();
+  }
   console.log('PASS stealth window: bounds, conceal/reveal, original state restoration, cleanup');
 } finally { global.setInterval = interval; global.clearInterval = clear; }

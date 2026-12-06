@@ -1,3 +1,4 @@
+const { normalizeCoverUrl } = require('./cover-url');
 // Registered, signed App search; the caller chooses website/new-release fallback.
 const { signedSearchRequest, parseSearchInteger, requestJson } = require('./app-source');
 const { getPlaybackDevice } = require('./playback-device');
@@ -17,10 +18,7 @@ function cleanTitle(value) {
 }
 
 function appCover(value) {
-  const url = String(value || '').trim();
-  if (!/^https?:\/\//i.test(url)) return '';
-  // The App returns HEIC variants that Chromium may not decode; leave them blank rather than a broken card.
-  return /\.heic(?:\?|$)/i.test(url) ? '' : url;
+  return normalizeCoverUrl(value);
 }
 
 async function defaultRequest(signed, deadline) {

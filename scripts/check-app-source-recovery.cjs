@@ -17,6 +17,7 @@ function load(axios, { realDevice = false, playbackDevice, now } = {}) {
     require(name) {
       if (name === 'node:crypto') return crypto;
       if (name === './sm3') return require('../src/native/sm3');
+      if (name === './cover-url') return require('../src/native/cover-url');
       if (name === './download-quality') return require('../src/native/download-quality');
       if (name === './playback-device') return playbackDevice ? playbackDevice : realDevice ? require('../src/native/playback-device')
         : { getPlaybackDevice: async () => ({ device_id: '1000000000000001', iid: '1000000000000002', cdid: 'fixture' }) };

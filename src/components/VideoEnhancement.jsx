@@ -1,8 +1,10 @@
-import React, { useCallback, useEffect, useId, useRef, useState } from 'react';
-import { createAnime4KRenderer, normalizeEnhancement, sharpenKernel } from '../videoEnhancement';
+import React, { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
+import { createAnime4KRenderer, createAnime4KSession, normalizeEnhancement, sharpenKernel } from '../videoEnhancement';
 import './VideoEnhancement.css';
 
 const STORAGE_KEY = 'hongguo:video-enhancement';
+const anime4kSession = createAnime4KSession();
+const GPU_FALLBACK_MESSAGE = '显卡增强已暂停；已恢复原画，重启应用后可再试';
 
 export function useVideoEnhancement() {
   const [settings, setSettings] = useState(() => {
@@ -11,12 +13,13 @@ export function useVideoEnhancement() {
   });
   const [status, setStatus] = useState({ state: 'idle', message: '' });
   const [saveError, setSaveError] = useState(false);
+  const anime4kSuspended = useSyncExternalStore(anime4kSession.subscribe, anime4kSession.isBlocked);
   const update = useCallback(patch => setSettings(current => normalizeEnhancement({ ...current, ...patch })), []);
   useEffect(() => {
     try { localStorage.setItem(STORAGE_KEY, JSON.stringify(settings)); setSaveError(false); }
     catch { setSaveError(true); }
   }, [settings]);
-  return { ...settings, update, status, setStatus, saveError };
+  return { ...settings, update, status, setStatus, saveError, anime4kSuspended };
 }
 
 export function VideoEnhancementControls({ enhancement, available = true }) {
@@ -26,7 +29,7 @@ export function VideoEnhancementControls({ enhancement, available = true }) {
       <select aria-label="画质增强" value={mode} disabled={!available} onChange={event => update({ mode: event.target.value })}>
         <option value="original">原画</option>
         <option value="sharpen">锐化</option>
-        <option value="anime4k">Anime4K 2×</option>
+        <option value="anime4k" disabled={enhancement.anime4kSuspended}>Anime4K 2×</option>
       </select>
     </label>
     {mode === 'sharpen' && <label className="video-enhancement-strength">锐化强度
@@ -46,7 +49,7 @@ export default function VideoEnhancement({ videoRef, source, available = true, e
   const canvasRef = useRef(null);
   const filterId = `video-sharpen-${useId().replace(/:/g, '')}`;
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const video = videoRef.current;
     const canvas = canvasRef.current;
     if (!video || !canvas) return;
@@ -62,7 +65,7 @@ export default function VideoEnhancement({ videoRef, source, available = true, e
 
     const abort = new AbortController();
     let renderer;
-    let pending = false;
+    let pending = null;
     let failed = false;
     let frameId = null;
     let rafId = null;
@@ -75,12 +78,17 @@ export default function VideoEnhancement({ videoRef, source, available = true, e
       if (rafId !== null) cancelAnimationFrame(rafId);
       frameId = rafId = null;
     };
+    const retireRenderer = () => {
+      anime4kSession.retire(renderer, pending);
+      renderer = null;
+    };
     const fail = error => {
+      if (error.code === 'GPU_DEVICE_LOST' || error.code === 'GPU_RELEASE_FAILED') anime4kSession.block();
       if (abort.signal.aborted || failed) return;
       failed = true;
       cancelFrame();
       canvas.style.visibility = 'hidden';
-      renderer?.dispose();
+      retireRenderer();
       setStatus({ state: 'error', message: error.name === 'SecurityError'
         ? '此片源限制画面处理；已恢复原画，可改用锐化'
         : (/^[\u4e00-\u9fff]/.test(error.message || '') ? error.message : '此片源暂不支持画质增强；已恢复原画，可改用锐化') });
@@ -103,24 +111,37 @@ export default function VideoEnhancement({ videoRef, source, available = true, e
           canvas.style.visibility = 'visible';
           setStatus(current => current.state === 'ready' ? current : { state: 'ready', message: 'Anime4K 2× 已开启' });
         }
-      } catch (error) { fail(error); }
+      } catch (error) {
+        if (error?.code === 'DIMENSION_CHANGED') {
+          revision++;
+          canvas.style.visibility = 'hidden';
+          retireRenderer();
+          redraw = false;
+          if (!abort.signal.aborted && !failed) initialize();
+        } else fail(error);
+      }
       finally {
         drawing = false;
         if (redraw) { redraw = false; draw(); }
         else schedule();
       }
     };
-    const initialize = async () => {
+    const initialize = () => {
       if (pending || renderer || failed || abort.signal.aborted || !visible() || video.readyState < 2 || !video.videoWidth) return;
-      pending = true;
-      setStatus({ state: 'loading', message: '正在准备 Anime4K…' });
-      try {
+      pending = (async () => {
+        const ready = await anime4kSession.ready(abort.signal);
+        if (failed || !visible()) return;
+        if (!ready) { fail(new Error(GPU_FALLBACK_MESSAGE)); return; }
+        setStatus({ state: 'loading', message: '正在准备 Anime4K…' });
         const next = await createAnime4KRenderer(video, canvas, { signal: abort.signal, onError: fail });
-        if (abort.signal.aborted || failed) { next.dispose(); return; }
+        if (abort.signal.aborted || failed) return next.dispose();
         renderer = next;
-        draw();
-      } catch (error) { if (error.name !== 'AbortError') fail(error); }
-      finally { pending = false; }
+      })().catch(error => {
+        if (error.name !== 'AbortError') fail(error);
+      }).finally(() => {
+        pending = null;
+        if (renderer) void draw();
+      });
     };
     const invalidate = () => { revision++; cancelFrame(); canvas.style.visibility = 'hidden'; };
     const refresh = () => { cancelFrame(); draw(); };
@@ -134,10 +155,9 @@ export default function VideoEnhancement({ videoRef, source, available = true, e
     document.addEventListener('visibilitychange', visibilityChange);
     initialize();
     return () => {
+      invalidate();
       abort.abort();
-      cancelFrame();
-      renderer?.dispose();
-      canvas.style.visibility = 'hidden';
+      retireRenderer();
       events.forEach(event => video.removeEventListener(event, refresh));
       video.removeEventListener('seeking', invalidate);
       video.removeEventListener('emptied', invalidate);

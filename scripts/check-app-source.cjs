@@ -69,6 +69,7 @@ function fixture({ wrongVid = false, fallback = 'https://vod.snssdk.com/info', m
       if (name === 'axios') return axios;
       if (name === './playback-device') return { getPlaybackDevice: async () => playbackDevice };
       if (name === './sm3') return require(path.join(nativeDir, 'sm3'));
+      if (name === './cover-url') return require('../src/native/cover-url');
       if (name === './download-quality') return require(path.join(nativeDir, 'download-quality'));
       if (name === 'node:process') return { platform, arch: 'x64' };
       if (name === 'node:crypto') return { ...crypto, createHash(name, ...args) {

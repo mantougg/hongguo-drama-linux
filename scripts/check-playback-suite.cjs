@@ -2,6 +2,10 @@
 const { spawnSync } = require('node:child_process');
 const path = require('node:path');
 const checks = [
+  "../src/native/cover-url.test.cjs",
+  "../src/native/video-enhancement-lifecycle.test.cjs",
+  "check-video-enhancement.cjs",
+  "check-stealth-window.cjs",
   "../src/native/playback-device.test.cjs",
   "../src/native/episode-comments.test.cjs",
   "../src/components/__tests__/comment-danmaku.test.mjs",
@@ -16,6 +20,7 @@ const checks = [
   "check-hongguo-identity.cjs",
   "check-episode-directory.cjs",
   "check-modern-app-playback.cjs",
+  "check-app-route-fallback.cjs",
   "check-danmaku-throttle.cjs",
   "check-xifan-title-display.cjs",
   "check-following-downloads.cjs",

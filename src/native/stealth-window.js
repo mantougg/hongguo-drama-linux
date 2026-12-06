@@ -1,5 +1,8 @@
 // Reuse the playing window so media, stream sessions and playback position stay intact.
-function createStealthController({ screen, getWindow }) {
+function createStealthController({ screen, getWindow, platform = process.platform, env = process.env }) {
+  // Wayland compositors may ignore window placement and restrict global cursor coordinates.
+  const waylandSession = platform === 'linux' &&
+    (String(env.XDG_SESSION_TYPE || '').toLowerCase() === 'wayland' || Boolean(env.WAYLAND_DISPLAY));
   let previous = null;
   let timer = null;
   let concealed = false;
@@ -35,6 +38,7 @@ function createStealthController({ screen, getWindow }) {
     send(win);
     timer = setInterval(() => {
       if (win.isDestroyed()) { clearInterval(timer); timer = null; return; }
+      if (waylandSession) return;
       const p = screen.getCursorScreenPoint(), b = win.getBounds();
       const outside = win.isMinimized() || p.x < b.x || p.x >= b.x + b.width || p.y < b.y || p.y >= b.y + b.height;
       if (outside === concealed) return;

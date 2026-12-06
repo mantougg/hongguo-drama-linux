@@ -39,6 +39,7 @@ function fixture(respond = () => categoryPayload()) {
           return Promise.resolve(respond(call, calls.length));
         },
       };
+      if (name === './cover-url') return require('../src/native/cover-url');
       if (name === './hongguo-app-search') return require(path.join(nativeDir, 'hongguo-app-search'));
       throw new Error(`Unexpected dependency: ${name}`);
     },

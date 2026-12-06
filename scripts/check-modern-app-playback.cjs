@@ -35,6 +35,8 @@ const failure = (code, extra) => Object.assign(new Error('PRIVATE_RESPONSE_SENTI
 (async () => {
   for (const contentType of ['1001', '1004']) {
     for (const [route, data] of [
+      ['preload-backup', { [contentType]: { [vid]: { video_model: model } } }],
+      ['player', { [contentType]: { [vid]: { video_model: model } } }],
       ['preload', { [contentType]: { [vid]: { video_model: model } } }],
       ['video-tab-upstream', { video_model_data: { [vid]: { video_model: JSON.stringify(model) } } }],
       ['video-tab', { [vid]: { video_model: model } }],
@@ -44,16 +46,19 @@ const failure = (code, extra) => Object.assign(new Error('PRIVATE_RESPONSE_SENTI
       assert.equal(result.url, media); assert.equal(result.width, 1080); assert.equal(result.height, 1920);
       assert.equal(result.recovery.route, route); assert.equal(app.calls.length, 1);
       const request = app.calls[0], signature = app.signatures[0];
-      assert.ok(request.timeout > 0 && request.timeout <= (route === 'preload' ? 6000 : 4000));
+      assert.ok(request.timeout > 0 && request.timeout <= (route === 'preload' ? 6000 : route === 'preload-backup' ? 3500 : 4000));
       assert.equal(signature.values.device_id, identity.device_id);
       assert.equal(signature.field21, route === 'video-tab-upstream' ? 377 : 312);
-      assert.equal(signature.compactEnvelope, route !== 'video-tab');
-      if (route === 'preload') {
-        assert.match(request.url, /multi_video_model\/preload\/v1/);
+      assert.equal(signature.compactEnvelope, ['preload', 'video-tab-upstream'].includes(route));
+      if (['preload', 'preload-backup', 'player'].includes(route)) {
+        assert.match(request.url, new RegExp('multi_video_model/' + (route === 'player' ? 'player' : 'preload') + '/v1'));
         assert.equal(request.method, 'POST'); assert.equal(request.headers['Content-Encoding'], 'gzip');
         const body = JSON.parse(gunzipSync(request.data));
         assert.deepEqual(body.mixed_video_id_map, { [contentType]: [vid] });
         assert.equal(body.biz_param.need_all_video_definition, true);
+        assert.equal(body.biz_param.device_level, route === 'preload-backup' ? 4 : 2);
+        assert.equal(result.sourceProvider, { preload: 'app-current', 'preload-backup': 'app-preload-backup', player: 'app-player' }[route]);
+        assert.ok(result.variants.every(variant => variant.sourceProvider === result.sourceProvider));
       } else {
         assert.equal(request.method, 'GET'); assert.equal(signature.values.video_id, vid);
         assert.match(request.url, /video_tab\/multi_video_model\/v1/);
@@ -117,9 +122,9 @@ const failure = (code, extra) => Object.assign(new Error('PRIVATE_RESPONSE_SENTI
     fetchAppPlayUrl: async (_vid, options) => { exhausted.push(options); throw failure('EMPTY_RESPONSE'); },
   } });
   assert.equal((await unavailable.fetchPlayUrlSingle(vid, sid, { force: true })).url, null);
-  assert.deepEqual(exhausted.map(options => options.route), ['preload', 'video-tab-upstream', 'video-tab', 'legacy']);
-  assert.ok(exhausted[3].deadline <= Date.now() + 12000);
-  assert.equal(new Set(exhausted.slice(0, 3).map(options => options.deadline)).size, 1, 'routes share one deadline');
+  assert.deepEqual(exhausted.map(options => options.route), ['preload', 'video-tab-upstream', 'video-tab', 'preload-backup', 'player', 'legacy']);
+  assert.ok(exhausted[5].deadline <= Date.now() + 12000);
+  assert.equal(new Set(exhausted.slice(0, 5).map(options => options.deadline)).size, 1, 'routes share one deadline');
 
   const controller = new AbortController();
   let entered, cancelledCalls = 0;

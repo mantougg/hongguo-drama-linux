@@ -31,6 +31,16 @@ const globalV6 = new BlockList();
 globalV6.addSubnet('2000::', 3, 'ipv6');
 globalV6.addSubnet('::ffff:0:0', 96, 'ipv6');
 
+const fakeAddresses = new BlockList();
+fakeAddresses.addSubnet('198.18.0.0', 15, 'ipv4');
+fakeAddresses.addSubnet('fc00::', 18, 'ipv6');
+fakeAddresses.addSubnet('::ffff:198.18.0.0', 111, 'ipv6');
+function isFakeAddress(address) {
+  const family = isIP(address);
+  return family === 4 ? fakeAddresses.check(address, 'ipv4')
+    : family === 6 && fakeAddresses.check(address, 'ipv6');
+}
+
 function isPublicAddress(address) {
   const family = isIP(address);
   return family === 4 ? !blocked.check(address, 'ipv4')
@@ -129,7 +139,7 @@ function webMediaRequestOptions(value, { trustedOfficialDns = false } = {}) {
         if (target && (!addresses.length || addresses.some(item => !isPublicAddress(item.address)))) {
           const official = target.origin === 'https://hongguoduanju.com';
           const fakeOnly = addresses.length && addresses.every(item => isPublicAddress(item.address) ||
-            item.family === 4 && /^198\.(18|19)\./.test(item.address));
+            isFakeAddress(item.address));
           if (official && fakeOnly && settings.family !== 6) {
             resolveOfficialAddress().then(finish, callback);
             return;

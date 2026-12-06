@@ -32,8 +32,13 @@ async function remuxHls({ url, output, ffmpeg, signal, cancelToken, request = re
     if (failure) throw failure;
     checkAccess();
   };
+  let lastStatfsAt = 0, lastStatfsBytes = 0;
   const ensureCapacity = extra => {
     if (stagedBytes + extra > capacityBytes) throw new Error('HLS 暂存空间不足，已停止');
+    const now = Date.now();
+    // Keep hard quotas per chunk; sample disk space during bursts, and always at remux boundaries.
+    if (extra > 0 && now - lastStatfsAt < 250 && stagedBytes + extra - lastStatfsBytes < 1024 * 1024) return;
+    lastStatfsAt = now; lastStatfsBytes = stagedBytes + extra;
     const stat = fs.statfsSync(temporary), free = Number(stat.bsize) * Number(stat.bavail);
     const needed = [...diskJobs].filter(job => job.device === diskJob.device)
       .reduce((sum, job) => sum + job.remaining(job === diskJob ? extra : 0), DISK_RESERVE);

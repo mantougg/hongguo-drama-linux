@@ -1,3 +1,4 @@
+const { normalizeCoverUrl } = require('./cover-url');
 // SPDX-License-Identifier: GPL-3.0-only
 // Signing and Spade algorithms adapted from woshishiq1/drpys
 // commit 22261adfa31435e3b3ef5a730b8a2a75bcaf1715, spider/js/红果果[短].js,
@@ -13,6 +14,7 @@ const { normalizeDownloadQuality, meetsDownloadQuality } = require('./download-q
 const localId = () => String(1000000000000000n + BigInt('0x' + crypto.randomBytes(6).toString('hex')));
 const PROCESS_NONCE = crypto.randomBytes(18).toString('base64url');
 const PROCESS_STARTED = Date.now();
+const PLAYER_API = 'https://api5-normal-sinfonlineb.fqnovel.com/novel/player/multi_video_model/player/v1';
 const PRELOAD_API = 'https://reading.snssdk.com/novel/player/multi_video_model/preload/v1';
 const BACKUP_PRELOAD_API = 'https://api5-normal-sinfonlineb.fqnovel.com/novel/player/multi_video_model/preload/v1';
 const VIDEO_DETAIL_API = 'https://api5-normal-sinfonlineb.fqnovel.com/novel/player/video_detail/v1/';
@@ -396,15 +398,16 @@ async function fetchModernAppPlayUrl(vid, options = {}) {
     if (!/^\d{1,30}$/.test(vid)) throw new Error('分集编号无效');
     options.signal?.throwIfAborted();
     const route = options.route || 'preload';
-    const budget = route === 'preload' ? 6000 : 4000;
+    const budget = route === 'preload' ? 6000 : route === 'preload-backup' ? 3500 : 4000;
     const deadline = Math.min(options.deadline ?? Infinity, Date.now() + budget);
     if (deadline <= Date.now()) throw Object.assign(new Error('App 片源请求超时'), { code: 'ETIMEDOUT' });
     const identity = await getPlaybackDevice(requestJson);
     options.signal?.throwIfAborted();
     if (deadline <= Date.now()) throw Object.assign(new Error('App 片源请求超时'), { code: 'ETIMEDOUT' });
     const contentType = String(options.contentType) === '1001' ? '1001' : '1004';
-    const signed = route === 'preload'
-        ? currentPlaybackRequest(identity, vid, PRELOAD_API, contentType)
+    const endpoint = { preload: PRELOAD_API, 'preload-backup': BACKUP_PRELOAD_API, player: PLAYER_API }[route];
+    const signed = endpoint
+        ? currentPlaybackRequest(identity, vid, endpoint, contentType)
         : videoTabRequest(identity, vid, 'api5-normal-sinfonlineb.fqnovel.com', route === 'video-tab-upstream');
     const timeout = AbortSignal.timeout(Math.max(0, deadline - Date.now()));
     const signal = options.signal ? AbortSignal.any([options.signal, timeout]) : timeout;
@@ -422,24 +425,45 @@ async function fetchAppEpisodeList(seriesId, { deadline = Date.now() + 14000 } =
     const sid = String(seriesId);
     if (!/^\d{1,30}$/.test(sid)) throw new Error('剧集编号无效');
     if (deadline <= Date.now()) throw Object.assign(new Error('App 详情请求超时'), { code: 'ETIMEDOUT' });
-    const identity = await getPlaybackDevice(requestJson);
+    let identity = await getPlaybackDevice(requestJson);
     if (deadline <= Date.now()) throw Object.assign(new Error('App 详情请求超时'), { code: 'ETIMEDOUT' });
     // App detail request from jackotom/hongguo-drama v8.5.
-    const signed = signCurrentAppRequest(identity, VIDEO_DETAIL_API, {
-        series_id: sid,
-        biz_param: { caller_scene: 'single_col', detail_page_version: 0, from_video_id: '',
-            need_all_video_definition: false, need_mp4_align: false, source: 4, video_id_type: 1 },
-    });
-    const signal = AbortSignal.timeout(Math.max(0, deadline - Date.now()));
-    const response = await requestJson(signed.url, {
-        method: signed.method, headers: signed.headers, data: signed.body, preserveEpisodeIds: true,
-    }, deadline, signal);
-    if (Number(response.code ?? response.Code) !== 0) {
-        throw Object.assign(new Error('App 详情接口拒绝请求'), { code: 'BUSINESS_REJECTED' });
+    const detailRequest = async sessionIdentity => {
+        const signed = signCurrentAppRequest(sessionIdentity, VIDEO_DETAIL_API, {
+            series_id: sid,
+            biz_param: { caller_scene: 'single_col', detail_page_version: 0, from_video_id: '',
+                need_all_video_definition: false, need_mp4_align: false, source: 4, video_id_type: 1 },
+        });
+        const signal = AbortSignal.timeout(Math.max(0, deadline - Date.now()));
+        const result = await requestJson(signed.url, {
+            method: signed.method, headers: signed.headers, data: signed.body, preserveEpisodeIds: true,
+        }, deadline, signal);
+        if (Number(result.code ?? result.Code) !== 0) {
+            // 只记录业务码与提示语，不含签名、设备指纹等敏感字段；便于区分限流与参数问题。
+            const businessCode = result.code ?? result.Code;
+            const businessMessage = String(result.message ?? result.msg ?? '').slice(0, 80);
+            sourceLog(`详情接口拒绝 code=${businessCode} ${businessMessage}`);
+            throw Object.assign(new Error('App 详情接口拒绝请求'), { code: 'BUSINESS_REJECTED', businessCode, businessMessage });
+        }
+        return result;
+    };
+    let response;
+    try {
+        response = await detailRequest(identity);
+    } catch (error) {
+        // 目录请求与播放模型共用同一份匿名会话；会话被网关拒绝（业务拒绝/空正文）时，
+        // 播放路径会轮换会话，这里原本不做，导致目录持续失败直到重启。轮换一次（内部
+        // 限频、全局共享）后重试；冷却期内拿到的仍是同一会话时按原错误结束。
+        if (!['BUSINESS_REJECTED', 'EMPTY_RESPONSE'].includes(error.code) || deadline - Date.now() < 3000) throw error;
+        const renewed = await getPlaybackDevice(requestJson, identity);
+        if (renewed === identity) throw error;
+        sourceLog('详情接口拒绝后已轮换会话重试');
+        response = await detailRequest(renewed);
     }
     const data = response.data?.video_data;
     if (String(data?.series_id) !== sid) throw new Error('App 详情返回的剧集与请求不一致');
-    return data;
+    return { ...data, series_cover: normalizeCoverUrl(data.series_cover), cover_url: normalizeCoverUrl(data.cover_url),
+        video_list: Array.isArray(data.video_list) ? data.video_list.map(item => ({ ...item, cover_url: normalizeCoverUrl(item.cover_url) })) : data.video_list };
 }
 
 // 取源阶段日志：只记录入口、响应大小、耗时、是否实际更新会话与结果。
@@ -556,7 +580,12 @@ async function resolveAppPlaybackResponse(response, vid, options, deadline, sign
     const inline = model.video_list && typeof model.video_list === 'object' && Object.keys(model.video_list).length > 0;
     const selection = { vid, requestedQuality, preferQuality: options.preferQuality };
     const routeRecovery = { route: recovery.route, sessionUpdated: recovery.sessionUpdated };
-    const result = variants => ({ ...variants[0], variants, recovery: routeRecovery });
+    const sourceProvider = options.sourceProvider || ({ preload: 'app-current', 'preload-backup': 'app-preload-backup',
+        player: 'app-player', 'video-tab-upstream': 'app-video-tab-upstream', 'video-tab': 'app-video-tab' }[recovery.route] || 'app-legacy');
+    const result = variants => {
+        const tagged = variants.map(variant => ({ ...variant, sourceProvider }));
+        return { ...tagged[0], variants: tagged, recovery: routeRecovery };
+    };
     const readSupplement = async (fallback, requestDeadline = deadline, requestSignal = signal) => {
         const outer = await requestJson(fallback, { headers: { 'User-Agent': VIDEO_UA } }, requestDeadline, requestSignal);
         if ([outer, outer.video_info].some(value => Number(value?.Code || value?.code || 0) !== 0)) {

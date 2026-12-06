@@ -29,3 +29,26 @@ persistent identity or retained device_token. The same in-memory identity is
 shared by all playback requests in one process. Search/catalogue signatures
 remain unchanged. app-source.js also accepts the current inline video_list
 without requesting the legacy fallback endpoint.
+
+
+Selected upstream stability adaptations made 2026-12-06 (GPL-3.0):
+
+App playback route fallback and recent successful URL retention reference
+  yxt02/hongguo-drama-linux
+  0231921e9b7bb4388b7853b7c8348efb7806c525
+  8b4ce32efe36ee78295f95f859f01ee73edeff7f
+  https://github.com/yxt02/hongguo-drama-linux
+
+Wayland stealth behavior, shared cover URL normalization, IPv6 Fake-IP DNS
+fallback, Anime4K GPU cleanup/session coordination and HLS statfs throttling
+reference jackotom/hongguo-drama:
+  42183cb7fbf36e5eef99f29d28edcdc3bcd5745a
+  49afb546db2a15e7e8c347cb97be89349f5fc9a1
+  de9e22bfeecbd5e83638268a391b0a11797acd2c
+  0b00faee969966003f7216800f4eeec6c5367ae0
+  731640cd16cf58a518686ba2108439b64391fb79
+  https://github.com/jackotom/hongguo-drama
+
+These adaptations preserve this Linux branch's media validation, quality,
+cancellation, ByteVC2 and release behavior. Synchronization scope and local
+validation are recorded in docs/UPSTREAM_SYNC.md.

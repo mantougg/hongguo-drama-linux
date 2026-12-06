@@ -13,12 +13,13 @@ const req = createRequire(source), MiB = 1024 * 1024, reserve = 512 * MiB;
 function fixture(capacity) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hongguo-hls-space-'));
   const children = [], monitors = new Set();
-  let external = 0, hold = false, afterManifest = null;
+  let external = 0, hold = false, afterManifest = null, statfsCalls = 0;
+  let now = 1000000;
   const used = directory => fs.readdirSync(directory, { withFileTypes: true }).reduce((sum, entry) => {
     const file = path.join(directory, entry.name);
     return sum + (entry.isDirectory() ? used(file) : fs.statSync(file).size);
   }, 0);
-  const statfs = () => ({ bsize: 1, bavail: reserve + capacity - used(root) - external });
+  const statfs = () => { statfsCalls++; return { bsize: 1, bavail: reserve + capacity - used(root) - external }; };
   const nativeFs = Object.assign({}, fs, { statfsSync: statfs });
   const promises = Object.assign({}, fs.promises, {
     statfs: async () => statfs(),
@@ -43,6 +44,7 @@ function fixture(capacity) {
   const module = { exports: {} };
   vm.runInNewContext(fs.readFileSync(source, 'utf8'), {
     module, exports: module.exports, Buffer, URL, AbortController, console,
+    Date: class extends Date { static now() { return now; } },
     setTimeout, clearTimeout, setInterval: fn => { monitors.add(fn); return fn; }, clearInterval: fn => monitors.delete(fn),
     require: name => name === 'node:fs' ? nativeFs : name === 'node:fs/promises' ? promises
       : name === 'node:child_process' ? { spawn } : req(name),
@@ -53,7 +55,7 @@ function fixture(capacity) {
       ? Buffer.from('#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:2,\npart.ts\n#EXT-X-ENDLIST\n') : Buffer.alloc(bytes)]) }),
     ...options,
   });
-  return { root, run, children, monitors, setExternal: value => external = value,
+  return { root, run, children, monitors, statfsCalls: () => statfsCalls, advance: ms => { now += ms; }, setExternal: value => external = value,
     hold: () => hold = true, afterManifest: fn => afterManifest = fn,
     close: () => fs.rmSync(root, { recursive: true, force: true }) };
 }
@@ -62,6 +64,25 @@ async function waitFor(test) {
   throw new Error('fixture did not reach expected state');
 }
 const checks = [
+  ['burst staging samples statfs while hard quotas stay enforced for every chunk', async () => {
+    const run = async (quota, advance) => {
+      const h = fixture(16 * MiB);
+      const request = async url => ({ status: 200, headers: {}, url, data: Readable.from((async function* () {
+        if (url.endsWith('.m3u8')) yield Buffer.from('#EXTM3U\n#EXTINF:2,\npart.ts\n#EXT-X-ENDLIST\n');
+        else for (let i = 0; i < 64; i++) { if (advance) { await new Promise(resolve => setImmediate(resolve)); h.advance(300); } yield Buffer.alloc(32768); }
+      })()) });
+      try {
+        const pending = h.run('burst', 0, { request, tempCapacityBytes: quota });
+        if (quota < MiB) { await assert.rejects(pending, /空间不足/); assert.equal(h.children.length, 0); }
+        else await pending;
+        return h.statfsCalls();
+      } finally { h.close(); }
+    };
+    const burst = await run(4 * MiB, false), spaced = await run(4 * MiB, true);
+    assert.ok(burst < 12, 'rapid 32KiB chunks must not each call statfs: ' + burst);
+    assert.ok(spaced > burst * 4, 'elapsed time must trigger fresh disk checks: ' + spaced);
+    await run(100000, false);
+  }],
   ['staging reserves space for the final output', async () => {
     const h = fixture(1.6 * MiB);
     try {

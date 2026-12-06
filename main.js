@@ -33,6 +33,7 @@ const { pickPlaybackVaapi } = require('./src/native/playback-vaapi');
 const { convertBytevc2, CONVERSION_PRIORITIES } = require('./src/native/bytevc2');
 const store = require('./src/store');
 const watchHistory = require('./src/native/watch-history');
+const { normalizeCoverUrl } = require('./src/native/cover-url');
 const { fitWindowBounds } = require('./src/native/window-layout');
 const { createEpisodePanelController } = require('./src/native/episode-panel');
 const { availableRelease, releasesApi } = require('./src/native/app-update');
@@ -441,6 +442,13 @@ let seriesRegistry = [];
 
 function loadSeriesRegistry() {
   seriesRegistry = store.getSeries() || [];
+  for (const series of seriesRegistry) {
+    if (!series || typeof series !== 'object') continue;
+    series.cover = normalizeCoverUrl(series.cover);
+    for (const episode of Array.isArray(series.episodes) ? series.episodes : []) {
+      if (episode && typeof episode === 'object') episode.cover = normalizeCoverUrl(episode.cover);
+    }
+  }
 }
 
 function saveSeriesRegistry() {
@@ -455,17 +463,23 @@ function upsertSeriesRegistry(data) {
   if (!data || !data.series_id || !Array.isArray(data.episodes) || data.episodes.length === 0) return;
   const sid = String(data.series_id);
   const idx = seriesRegistry.findIndex((s) => String(s.series_id) === sid);
+  const previous = seriesRegistry[idx];
+  const previousEpisodes = new Map((previous?.episodes || []).map(episode => [String(episode.vid), episode]));
+  const validContentType = value => ['1001', '1004'].includes(String(value)) ? String(value) : undefined;
+  const contentType = validContentType(data.content_type) || validContentType(previous?.content_type);
   const entry = {
     series_id: sid,
     series_title: data.series_title || '未命名短剧',
-    cover: data.cover || '',
+    content_type: contentType,
+    cover: normalizeCoverUrl(data.cover),
     total: data.episodes.length,
     web_accessible_episodes: data.web_accessible_episodes ?? null,
     episodes: data.episodes.map((e) => ({
       vid: String(e.vid),
+      content_type: validContentType(e.content_type) || validContentType(previousEpisodes.get(String(e.vid))?.content_type) || contentType,
       vid_index: e.vid_index || 0,
       title: e.title || '',
-      cover: e.cover || '',
+      cover: normalizeCoverUrl(e.cover),
       web_available: e.web_available ?? null,
       locked: e.locked === true,
     })),
@@ -1944,6 +1958,10 @@ async function withMediaRecovery(vid, seriesId, options, consume) {
     || ['ECONNRESET', 'ECONNABORTED', 'ETIMEDOUT', 'EPIPE', 'ERR_BAD_RESPONSE', 'ERR_STREAM_PREMATURE_CLOSE', 'EAI_AGAIN'].includes(error?.code));
   const rounds = options.recover !== false && /^\d{1,30}$/.test(String(vid)) ? 3 : 1;
   let lastError, transfers = 0;
+  const failedRoutes = new Set(), seen = new Set();
+  const series = seriesRegistry.find(item => String(item.series_id) === String(seriesId));
+  const episode = series?.episodes?.find(item => String(item.vid) === String(vid));
+  const contentType = episode?.content_type || series?.content_type;
   try {
     for (let round = 0; round < rounds; round++) {
       cancelled();
@@ -1957,6 +1975,7 @@ async function withMediaRecovery(vid, seriesId, options, consume) {
       try {
         info = !round && options.playInfo || await awaitMediaOperation(hongguo.fetchPlayUrlSingle(vid, seriesId,
           { quality: options.quality, preferQuality: options.preferQuality, force: options.force || round > 0,
+            contentType, deferRoutes: [...failedRoutes],
             role: options.sourceRole, onStage: options.onStage, signal: controller.signal,
             // Leave time for the provider's terminal supplement result to reach this waiter.
             supplementDeadline: Date.now() + lookupTimeout - 1000 }), controller.signal, lookupTimeout);
@@ -1969,11 +1988,12 @@ async function withMediaRecovery(vid, seriesId, options, consume) {
       cancelled();
       if (!info?.url) {
         lastError = Object.assign(new Error(info?.error || '未获取到有效播放地址'), { code: info?.code, sources: info?.sources });
-        if (!recoverable(lastError) || info?.locked
+        const transient = info?.sources?.some(source => /^(?:TIMEOUT|NETWORK_ERROR|HTTP_(?:408|5\d\d))$/.test(source.code));
+        if (!recoverable(lastError) || info?.locked || (info?.sources?.length && !transient)
           || (info?.sources?.length === 1 && info.sources[0]?.code === 'UNSUPPORTED_CODEC')) throw lastError;
         continue;
       }
-      const seen = new Set();
+      let routeFailures = 0;
       for (const candidate of [info, ...(options.recover === false ? [] : info.variants || info.candidates || [])]) {
         const identity = JSON.stringify([candidate.url, candidate.contentKey, candidate.spadeA, candidate.userAgent, candidate.referer, candidate.omitReferer]);
         if (!candidate.url || seen.has(identity)) continue;
@@ -1989,7 +2009,10 @@ async function withMediaRecovery(vid, seriesId, options, consume) {
           if (!recoverable(error)) throw error;
           lastError = error;
           hongguo.markWebMediaFailure?.(candidate);
-          if (transfers >= 4) throw lastError;
+          hongguo.markAppMediaFailure?.(candidate);
+          if (candidate.sourceProvider) failedRoutes.add(candidate.sourceProvider);
+          if (transfers >= 6) throw lastError;
+          if (candidate.sourceProvider && ++routeFailures >= 2) break;
         }
       }
     }
@@ -2094,7 +2117,10 @@ function registerStreamProtocol() {
         try { checkIdentity(); } catch (error) { upstream.data.destroy(); throw error; }
         entry.playInfo = playInfo;
         upstream.data.once('error', () => {
-          if (!controller.signal.aborted) hongguo.markWebMediaFailure?.(playInfo);
+          if (!controller.signal.aborted) {
+            hongguo.markWebMediaFailure?.(playInfo);
+            hongguo.markAppMediaFailure?.(playInfo);
+          }
         });
         upstream.data.once('close', cleanup);
         const headers = { 'Content-Type': 'video/mp4', 'Cache-Control': 'no-store' };

@@ -172,6 +172,19 @@ const checks = [
     const records = [{ address: '198.18.14.190', family: 4 }];
     const lookup = (guard, host) => new Promise((resolve, reject) => guard.lookup(host, { all: true },
       (error, result) => error ? reject(error) : resolve(result)));
+    for (const addresses of [[{ address: 'fc00::42', family: 6 }], [{ address: '::ffff:198.18.14.190', family: 6 }],
+      [...records, { address: 'fc00::42', family: 6 }, { address: '2001:4860:4860::8888', family: 6 }]]) {
+      const compatible = guardWithDns(addresses).webMediaRequestOptions('https://hongguoduanju.com/a');
+      assert.equal((await lookup(compatible, 'hongguoduanju.com'))[0].address, '8.8.8.8');
+      await assert.rejects(lookup(guardWithDns(addresses).webMediaRequestOptions('https://other.example/a'), 'other.example'), /公网/);
+      await assert.rejects(new Promise((resolve, reject) => compatible.lookup('hongguoduanju.com', { all: true, family: 6 },
+        (error, result) => error ? reject(error) : resolve(result))), /公网/);
+    }
+    for (const address of ['fd00::1', 'fc40::1', '::1']) {
+      await assert.rejects(lookup(guardWithDns([...records, { address, family: 6 }])
+        .webMediaRequestOptions('https://hongguoduanju.com/a'), 'hongguoduanju.com'), /公网/);
+    }
+    assert.throws(() => guardWithDns(records).webMediaRequestOptions('https://[fc00::42]/a'), /公网/);
     const guard = guardWithDns(records).webMediaRequestOptions('https://hongguoduanju.com/video/a');
     assert.equal((await lookup(guard, 'hongguoduanju.com'))[0].address, '8.8.8.8');
     await assert.rejects(lookup(guardWithDns(records, '127.0.0.1').webMediaRequestOptions('https://hongguoduanju.com/a'), 'hongguoduanju.com'), /公网/);
