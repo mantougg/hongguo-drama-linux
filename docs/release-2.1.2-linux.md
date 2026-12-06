@@ -29,10 +29,10 @@
 
 | 文件 | 大小 | 使用方式 |
 |---|---:|---|
-| `hongguo-drama-2.1.2-linux-x64.tar.gz` | 256.8 MiB | 解压后运行 `hongguo-linux-x64/红果短剧.sh` |
+| `hongguo-drama-2.1.2-linux-x64.tar.gz` | 256.7 MiB | 解压后运行 `hongguo-linux-x64/红果短剧.sh` |
 | `红果短剧-2.1.2-linux-x86_64.AppImage` | 260.0 MiB | 赋予执行权限后运行；需要系统允许 FUSE 挂载 |
 | `SHA256SUMS-2.1.2.txt` | — | 两个包的 SHA256 校验值 |
 
-产物均位于项目 `dist/`。本机 AppImage 的 FUSE 挂载被系统权限拒绝；已使用 `--appimage-extract` 解压，并以产物自带的 `AppRun` 通过上述桌面测试。在同类环境建议使用便携压缩包。
+产物均位于项目 `dist/`，为含分集目录会话轮换的最终构建（21 时重建后重新生成校验值）。本机 AppImage 的 FUSE 挂载被系统权限拒绝；已使用 `--appimage-extract` 解压，并以产物自带的 `AppRun` 通过上述桌面测试。在同类环境建议使用便携压缩包。
 
-本次仅生成本地包，未安装到现有应用、未上传发行版。测试使用隔离资料目录；日志和桌面截图位于忽略目录 `work/package-2.1.2-20261206/`。
+tar.gz 已于当日 21 时安装到本机现有应用（`~/.local/opt/hongguo-drama`）并冒烟启动验证；未上传发行版。测试使用隔离资料目录；日志和桌面截图位于忽略目录 `work/package-2.1.2-20261206/`。
