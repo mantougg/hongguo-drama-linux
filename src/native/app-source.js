@@ -13,6 +13,9 @@ const { normalizeDownloadQuality, meetsDownloadQuality } = require('./download-q
 const localId = () => String(1000000000000000n + BigInt('0x' + crypto.randomBytes(6).toString('hex')));
 const PROCESS_NONCE = crypto.randomBytes(18).toString('base64url');
 const PROCESS_STARTED = Date.now();
+const PRELOAD_API = 'https://reading.snssdk.com/novel/player/multi_video_model/preload/v1';
+const BACKUP_PRELOAD_API = 'https://api5-normal-sinfonlineb.fqnovel.com/novel/player/multi_video_model/preload/v1';
+const VIDEO_DETAIL_API = 'https://api5-normal-sinfonlineb.fqnovel.com/novel/player/video_detail/v1/';
 const VIDEO_API = 'https://api5-normal-sinfonlineb.fqnovel.com/novel/player/multi_video_model/v1/';
 // 主备入口与快速恢复的实测依据见 docs/linux-app-source-recovery-plan.md。
 const MODEL_ROUTES = { main: new URL(VIDEO_API).hostname, backup: 'api5-normal-hl.fqnovel.com' };
@@ -158,6 +161,66 @@ function playbackRequest(payload, identity, host = new URL(VIDEO_API).hostname) 
     } };
 }
 
+function currentPlaybackRequest(identity, videoId, endpoint, contentType) {
+    // Current-app profile from N3urda/hongguoTV ef328f3a: V5 preload + device_level=2.
+    return signCurrentAppRequest(identity, endpoint, {
+        biz_param: { detail_page_version: 0, device_level: endpoint === BACKUP_PRELOAD_API ? 4 : 2, disable_digg_stat: false,
+            disable_video_relate_book: false, need_all_video_definition: true, need_mp4_align: false,
+            use_os_player: false, use_server_dns: false, video_platform: 1024 },
+        mixed_video_id_map: { [contentType]: [String(videoId)] },
+        dr_scene: 'preload',
+    }, { compactEnvelope: endpoint === PRELOAD_API });
+}
+
+function signCurrentAppRequest(identity, endpoint, payload, signingOptions = {}) {
+    const { gzipSync } = require('node:zlib');
+    const { signPlaybackV5 } = require('./playback-v5');
+    const body = gzipSync(Buffer.from(JSON.stringify(payload)));
+    const signed = signPlaybackV5({
+        base: endpoint,
+        values: currentAppValues(identity),
+        body, now: Date.now(), field21: 312, ...signingOptions,
+    });
+    return { ...signed, body, method: 'POST', headers: { ...signed.headers,
+        'User-Agent': 'okhttp/4.12.0', Accept: 'application/json',
+        'Content-Type': 'application/json; charset=utf-8', 'Content-Encoding': 'gzip' } };
+}
+
+function currentAppValues(identity) {
+    return {
+        aid: '8662', app_name: 'novelread', version_code: '74532', version_name: '7.4.5.32',
+        update_version_code: '74532', manifest_version_code: '74532', os: 'android', ssmix: 'a',
+        channel: 'update_64', device_platform: 'android', device_type: '25053RT47C',
+        device_brand: 'Redmi', os_version: '16', os_api: '36', ac: 'wifi', language: 'zh',
+        host_abi: 'arm64-v8a', iid: identity.iid, cdid: identity.cdid, device_id: identity.device_id,
+    };
+}
+
+function videoTabRequest(identity, vid, host, upstream = false) {
+    const { signPlaybackV5 } = require('./playback-v5');
+    // App video-tab recovery from N3urda/hongguoTV 0.16.27.
+    // jackotom/hongguo-drama 8.5 uses a different V5 profile for the same App endpoint.
+    const appValues = upstream ? {
+        aid: '8662', app_name: 'novelread', version_code: '74332', version_name: '7.4.3.32',
+        channel: 'vivo_8662_64', device_platform: 'android', device_type: 'PGT-AN10',
+        os_version: '12', update_version_code: '74332',
+        iid: identity.iid, cdid: identity.cdid, device_id: identity.device_id,
+    } : currentAppValues(identity);
+    const signed = signPlaybackV5({
+        base: `https://${host}/reading/bookapi/video_tab/multi_video_model/v1/`,
+        values: {
+            ...appValues, video_id: vid, video_id_type: '0', device_level: '1',
+            need_all_video_definition: '1', need_mp4_align: '0', use_os_player: '0',
+            video_platform: '1024', source: '0', from_video_id: '',
+        },
+        body: null, now: Date.now(), field21: upstream ? 377 : 312, compactEnvelope: upstream,
+    });
+    return { ...signed, method: 'GET', headers: { ...signed.headers,
+        ...(upstream ? { 'User-Agent': 'okhttp/4.12.0', Accept: 'application/json' }
+            : { 'User-Agent': VIDEO_UA.replace('/71332', '/73932'),
+                Accept: 'application/json; charset=utf-8', 'Accept-Language': 'zh-CN,zh;q=0.9' }) } };
+}
+
 function parseSearchInteger(value) {
     if (typeof value !== 'number' && (typeof value !== 'string' || !/^\d+$/.test(value.trim()))) return null;
     const number = Number(value);
@@ -284,6 +347,7 @@ function checkedUrl(value, domains, base) {
 
 async function requestJson(url, options, deadline, signal) {
     const axios = require('axios');
+    const { preserveEpisodeIds, ...request } = options;
     for (let redirects = 0; redirects < 4; redirects++) {
         url = checkedUrl(url, ['fqnovel.com', 'snssdk.com']);
         const timeout = deadline - Date.now();
@@ -291,13 +355,13 @@ async function requestJson(url, options, deadline, signal) {
         let response;
         try {
             response = await axios({
-                ...options, url, timeout, signal, maxRedirects: 0,
+                ...request, url, timeout, signal, maxRedirects: 0,
                 responseType: 'text', transformResponse: [(data) => data],
-                maxContentLength: 2 * 1024 * 1024, maxBodyLength: 1024 * 1024,
+                maxContentLength: (preserveEpisodeIds ? 8 : 2) * 1024 * 1024, maxBodyLength: 1024 * 1024,
                 validateStatus: () => true,
             });
         } catch (error) {
-            const code = signal.aborted ? 'ETIMEDOUT' : ['ECONNABORTED', 'ETIMEDOUT', 'ENOTFOUND', 'EAI_AGAIN',
+            const code = signal?.aborted ? 'ETIMEDOUT' : ['ECONNABORTED', 'ETIMEDOUT', 'ENOTFOUND', 'EAI_AGAIN',
                 'ECONNRESET', 'ECONNREFUSED', 'EHOSTUNREACH', 'ENETUNREACH', 'EPIPE', 'ERR_CANCELED'].includes(error.code) ? error.code : 'ERR_NETWORK';
             throw Object.assign(new Error(['ECONNABORTED', 'ETIMEDOUT'].includes(code)
                 ? 'App 片源请求超时' : 'App 片源网络请求失败，请稍后重试'), { code });
@@ -312,11 +376,70 @@ async function requestJson(url, options, deadline, signal) {
         if (typeof response.data === 'string' && !response.data.trim()) {
             throw Object.assign(new Error('App 接口返回空响应'), { code: 'EMPTY_RESPONSE' });
         }
-        const parsed = typeof response.data === 'string' ? jsonBody(response.data) : response.data;
+        let data = response.data;
+        if (preserveEpisodeIds && typeof data === 'string') {
+            // Consume whole JSON strings too, so escaped text inside titles is untouched.
+            data = data.replace(/("(?:series_id|vid)"\s*:\s*)(\d{16,})(?=\s*[,}\]])|"(?:\\.|[^"\\])*"/g,
+                (match, key, id) => key ? `${key}"${id}"` : match);
+        }
+        const parsed = typeof data === 'string' ? jsonBody(data) : data;
         if (!parsed || typeof parsed !== 'object') throw Object.assign(new Error('App 接口未返回有效数据'), { code: 'INVALID_RESPONSE' });
         return parsed;
     }
     throw Object.assign(new Error('App 片源跳转次数过多'), { code: 'SECURITY_BLOCKED' });
+}
+
+// Recovery request profiles from yxt02/hongguo-drama-linux 0231921e9b (8.5 upstream protocol).
+async function fetchModernAppPlayUrl(vid, options = {}) {
+    normalizeDownloadQuality(options.quality);
+    vid = String(vid || '');
+    if (!/^\d{1,30}$/.test(vid)) throw new Error('分集编号无效');
+    options.signal?.throwIfAborted();
+    const route = options.route || 'preload';
+    const budget = route === 'preload' ? 6000 : 4000;
+    const deadline = Math.min(options.deadline ?? Infinity, Date.now() + budget);
+    if (deadline <= Date.now()) throw Object.assign(new Error('App 片源请求超时'), { code: 'ETIMEDOUT' });
+    const identity = await getPlaybackDevice(requestJson);
+    options.signal?.throwIfAborted();
+    if (deadline <= Date.now()) throw Object.assign(new Error('App 片源请求超时'), { code: 'ETIMEDOUT' });
+    const contentType = String(options.contentType) === '1001' ? '1001' : '1004';
+    const signed = route === 'preload'
+        ? currentPlaybackRequest(identity, vid, PRELOAD_API, contentType)
+        : videoTabRequest(identity, vid, 'api5-normal-sinfonlineb.fqnovel.com', route === 'video-tab-upstream');
+    const timeout = AbortSignal.timeout(Math.max(0, deadline - Date.now()));
+    const signal = options.signal ? AbortSignal.any([options.signal, timeout]) : timeout;
+    const started = Date.now();
+    const response = await requestJson(signed.url, {
+        method: signed.method, headers: signed.headers, data: signed.body,
+    }, deadline, signal);
+    const entries = response.data?.[contentType] ?? response.data?.video_model_data ?? response.data;
+    return resolveAppPlaybackResponse({ ...response, data: { [vid]: entries?.[vid] } }, vid, options, deadline, signal, {
+        recovery: { route, sessionUpdated: false }, role: options.role || 'background', started,
+    });
+}
+
+async function fetchAppEpisodeList(seriesId, { deadline = Date.now() + 14000 } = {}) {
+    const sid = String(seriesId);
+    if (!/^\d{1,30}$/.test(sid)) throw new Error('剧集编号无效');
+    if (deadline <= Date.now()) throw Object.assign(new Error('App 详情请求超时'), { code: 'ETIMEDOUT' });
+    const identity = await getPlaybackDevice(requestJson);
+    if (deadline <= Date.now()) throw Object.assign(new Error('App 详情请求超时'), { code: 'ETIMEDOUT' });
+    // App detail request from jackotom/hongguo-drama v8.5.
+    const signed = signCurrentAppRequest(identity, VIDEO_DETAIL_API, {
+        series_id: sid,
+        biz_param: { caller_scene: 'single_col', detail_page_version: 0, from_video_id: '',
+            need_all_video_definition: false, need_mp4_align: false, source: 4, video_id_type: 1 },
+    });
+    const signal = AbortSignal.timeout(Math.max(0, deadline - Date.now()));
+    const response = await requestJson(signed.url, {
+        method: signed.method, headers: signed.headers, data: signed.body, preserveEpisodeIds: true,
+    }, deadline, signal);
+    if (Number(response.code ?? response.Code) !== 0) {
+        throw Object.assign(new Error('App 详情接口拒绝请求'), { code: 'BUSINESS_REJECTED' });
+    }
+    const data = response.data?.video_data;
+    if (String(data?.series_id) !== sid) throw new Error('App 详情返回的剧集与请求不一致');
+    return data;
 }
 
 // 取源阶段日志：只记录入口、响应大小、耗时、是否实际更新会话与结果。
@@ -351,18 +474,19 @@ async function renewPlaybackSession(role, identity, deadline, signal) {
 }
 
 async function fetchAppPlayUrl(vid, options = {}) {
-    const requestedQuality = normalizeDownloadQuality(options.quality);
+    normalizeDownloadQuality(options.quality);
     const role = ['foreground', 'next', 'distant'].includes(options.role) ? options.role : 'background';
     const onStage = typeof options.onStage === 'function' ? options.onStage : null;
     vid = String(vid || '');
     if (!/^\d{1,30}$/.test(vid)) throw new Error('分集编号无效');
     const payload = JSON.stringify({
         biz_param: { detail_page_version: 0, device_level: 3, disable_digg_stat: false, need_all_video_definition: true, need_mp4_align: false, use_os_player: false, use_server_dns: false, video_platform: 1024 },
-        mixed_video_id_map: { '1004': [vid] },
+        mixed_video_id_map: { [String(options.contentType) === '1001' ? '1001' : '1004']: [vid] },
     });
     let identity = await getPlaybackDevice(requestJson);
     // Registration has its own 8s budget; the model round keeps the foreground 30s cap with renewal budget reserved.
-    const budget = role === 'foreground' || role === 'next' ? 27000 : 12000;
+    const budget = Math.max(0, Math.min(role === 'foreground' || role === 'next' ? 27000 : 12000,
+        options.deadline == null ? Infinity : options.deadline - Date.now()));
     const deadline = Date.now() + budget;
     // 外部取消（切集、换剧、退出）与超时共同约束本轮：冷却等待和注册在任务取消后不再继续。
     const timeoutSignal = AbortSignal.timeout(budget);
@@ -420,6 +544,11 @@ async function fetchAppPlayUrl(vid, options = {}) {
         sourceLog(`${vid} ${role} ${routeLabel(recovery.route)} ${JSON.stringify(response).length}B ` +
             `${Date.now() - started}ms 会话${recovery.sessionUpdated ? '已更新' : '未更新'} 成功`);
     }
+    return resolveAppPlaybackResponse(response, vid, options, deadline, signal, { recovery, role, started });
+}
+
+async function resolveAppPlaybackResponse(response, vid, options, deadline, signal, { recovery, role, started }) {
+    const requestedQuality = normalizeDownloadQuality(options.quality);
     if (Number(response.Code || response.code || 0) !== 0) throw Object.assign(new Error('App 接口暂未提供本集播放信息'), { code: 'BUSINESS_REJECTED' });
     const entry = response.data?.[vid];
     const model = typeof entry?.video_model === 'string' ? jsonBody(entry.video_model) : entry?.video_model;
@@ -440,7 +569,7 @@ async function fetchAppPlayUrl(vid, options = {}) {
         const fallback = parseFallback(model.fallback_api);
         if (!fallback) throw Object.assign(new Error('App 接口未返回本集片源地址'), { code: 'MISSING_MODEL' });
         const info = await readSupplement(fallback).catch(error => {
-            if (error.code !== 'EMPTY_RESPONSE') throw error;
+            if (error.code !== 'EMPTY_RESPONSE') throw Object.assign(error, { recovery: { ...routeRecovery, stage: 'supplement' } });
             sourceLog(`${vid} ${role} 补充信息 0B ${Date.now() - started}ms 空响应`);
             throw Object.assign(new Error('补充播放信息返回空响应，请稍后重试'),
                 { code: 'EMPTY_RESPONSE', recovery: { ...routeRecovery, fastUpdate: 'none', stage: 'supplement' } });
@@ -613,4 +742,4 @@ function selectAppVariants(info, { vid, requestedQuality, preferQuality, inline 
         : Object.assign(new Error('本集片源地址或密钥无法解析'), { code: 'INVALID_RESPONSE' });
 }
 
-module.exports = { fetchAppPlayUrl, signedSearchRequest, signedMetadataRequest, parseSearchInteger, requestJson, SEARCH_API, SEARCH_UA };
+module.exports = { fetchAppPlayUrl, fetchModernAppPlayUrl, fetchAppEpisodeList, signedSearchRequest, signedMetadataRequest, parseSearchInteger, requestJson, SEARCH_API, SEARCH_UA };

@@ -14,6 +14,8 @@ const checks = [
   "check-hls-space.cjs",
   "check-web-media-guard.cjs",
   "check-hongguo-identity.cjs",
+  "check-episode-directory.cjs",
+  "check-modern-app-playback.cjs",
   "check-xifan-title-display.cjs",
   "check-following-downloads.cjs",
   "check-default-compat.cjs",

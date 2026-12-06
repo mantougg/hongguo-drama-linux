@@ -138,7 +138,7 @@ const checks = [
     ];
     for (const [response, second, expected] of cases) {
       const app = load('app-source.js', { axios: async config => ({ status: 200, headers: {},
-        ...(config.method === 'POST' ? response : { data: second }) }) });
+        ...((config.method === 'POST' || config.url.includes('/video_tab/multi_video_model/')) ? response : { data: second }) }) });
       const f = load('hongguo.js', { './app-source': app });
       const result = await f.fetchPlayUrlSingle('11', '1', { quality: '720p' });
       assert.equal(result.sources[0].code, expected);
